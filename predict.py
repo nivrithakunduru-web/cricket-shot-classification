@@ -1,186 +1,136 @@
-
 import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+from torchvision.models import efficientnet_b0
 
-from torchvision.models import (
-    efficientnet_b0,
-    EfficientNet_B0_Weights
-)
+CHECKPOINT_PATH = "exp04_best.pth"
+NUM_FRAMES = 40
+IMAGE_SIZE = 224
 
+CLASSES = [
+    "cover", "defense", "flick", "hook", "late_cut",
+    "lofted", "pull", "square_cut", "straight", "sweep"
+]
 
 class BiGRUWithAttention(nn.Module):
-    def __init__(
-        self,
-        input_size=1280,
-        hidden_size=256,
-        num_layers=2,
-        num_classes=10,
-        dropout=0.4
-    ):
+    def __init__(self):
         super().__init__()
-
         self.gru = nn.GRU(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
+            input_size=1280,
+            hidden_size=256,
+            num_layers=2,
             batch_first=True,
             bidirectional=True,
-            dropout=dropout if num_layers > 1 else 0
+            dropout=0.4
         )
-
-        self.attention = nn.Linear(hidden_size * 2, 1)
-        self.classifier = nn.Linear(
-            hidden_size * 2, num_classes
-        )
+        self.attention = nn.Linear(512, 1)
+        self.classifier = nn.Linear(512, 10)
 
     def forward(self, x):
-        gru_out, _ = self.gru(x)
-        scores = self.attention(gru_out).squeeze(-1)
-        weights = torch.softmax(scores, dim=1)
-
-        context = torch.sum(
-            gru_out * weights.unsqueeze(-1),
-            dim=1
-        )
-
-        return self.classifier(context)
+        x, _ = self.gru(x)
+        weights = torch.softmax(self.attention(x), dim=1)
+        x = torch.sum(weights * x, dim=1)
+        return self.classifier(x)
 
 
-class CricketShotPredictor:
-    def __init__(self, checkpoint_path, device=None):
-        self.device = torch.device(
-            device or (
-                "cuda" if torch.cuda.is_available()
-                else "cpu"
-            )
-        )
-
-        checkpoint = torch.load(
-            checkpoint_path,
-            map_location="cpu",
-            weights_only=True
-        )
-
-        self.class_names = checkpoint["class_names"]
-        self.config = checkpoint["preprocessing"]
-
-        self.model = BiGRUWithAttention(
-            **checkpoint["model_config"]
-        )
-
-        self.model.load_state_dict(
-            checkpoint["model_state_dict"],
-            strict=True
-        )
-
-        self.model.to(self.device).eval()
-
-        # Use the same pretrained EfficientNet-B0
-        weights = EfficientNet_B0_Weights.DEFAULT
-        self.backbone = efficientnet_b0(weights=weights)
+class CricketModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = efficientnet_b0(weights=None)
         self.backbone.classifier = nn.Identity()
-        self.backbone.to(self.device).eval()
+        self.bigru = BiGRUWithAttention()
 
-    def preprocess_video(self, video_path):
-        cap = cv2.VideoCapture(str(video_path))
+    def forward(self, x):
+        batch, frames, channels, height, width = x.shape
+        x = x.reshape(batch * frames, channels, height, width)
+        x = self.backbone(x)
+        x = x.reshape(batch, frames, 1280)
+        return self.bigru(x)
 
-        if not cap.isOpened():
-            raise ValueError("Cannot open video")
 
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total <= 0:
-            cap.release()
-            raise ValueError("Video has no readable frames")
+device = torch.device("cpu")
 
-        num_frames = self.config["num_frames"]
-        image_size = self.config["image_size"]
 
-        indices = np.linspace(
-            0, total - 1, num_frames
-        ).astype(int)
+def load_model():
+    checkpoint = torch.load(
+        CHECKPOINT_PATH,
+        map_location=device,
+        weights_only=True
+    )
 
-        mean = np.array(
-            self.config["mean"], dtype=np.float32
-        )
-        std = np.array(
-            self.config["std"], dtype=np.float32
-        )
+    model = CricketModel().to(device)
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    model.eval()
+    return model
 
-        frames = []
 
-        try:
-            for idx in indices:
-                cap.set(
-                    cv2.CAP_PROP_POS_FRAMES,
-                    int(idx)
-                )
-                ok, frame = cap.read()
+def preprocess_video(video_path):
+    cap = cv2.VideoCapture(str(video_path))
 
-                if not ok:
-                    raise ValueError(
-                        f"Failed to read frame {idx}"
-                    )
+    if not cap.isOpened():
+        raise ValueError(f"Cannot open video: {video_path}")
 
-                frame = cv2.cvtColor(
-                    frame, cv2.COLOR_BGR2RGB
-                )
+    decoded_frames = []
 
-                frame = cv2.resize(
-                    frame, (image_size, image_size)
-                )
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-                frame = frame.astype(
-                    np.float32
-                ) / 255.0
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        rgb = cv2.resize(rgb, (IMAGE_SIZE, IMAGE_SIZE))
+        decoded_frames.append(rgb)
 
-                frame = (frame - mean) / std
-                frame = np.transpose(frame, (2, 0, 1))
-                frames.append(frame)
+    cap.release()
 
-        finally:
-            cap.release()
+    if not decoded_frames:
+        raise ValueError("No frames decoded from the video.")
 
-        return torch.from_numpy(
-            np.stack(frames)
-        ).float()
+    indices = np.linspace(
+        0, len(decoded_frames) - 1, NUM_FRAMES
+    ).astype(int)
 
-    @torch.inference_mode()
-    def predict(self, video_path):
-        frames = self.preprocess_video(
-            video_path
-        ).to(self.device)
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-        # Process frames in small batches to
-        # avoid GPU/CPU memory spikes.
-        chunks = []
+    frames = []
 
-        for chunk in frames.split(8):
-            chunks.append(
-                self.backbone(chunk)
-            )
+    for idx in indices:
+        img = decoded_frames[idx].astype(np.float32) / 255.0
+        img = (img - mean) / std
+        img = np.transpose(img, (2, 0, 1))
+        frames.append(img)
 
-        features = torch.cat(
-            chunks, dim=0
-        ).unsqueeze(0)
+    return torch.from_numpy(np.stack(frames)).float()
 
-        logits = self.model(features)
-        probabilities = torch.softmax(
-            logits, dim=1
-        )[0]
 
-        confidence, index = probabilities.max(dim=0)
+def predict_video(video_path, model=None):
+    if model is None:
+        model = load_model()
 
-        return {
-            "predicted_class": self.class_names[
-                index.item()
-            ],
-            "confidence": confidence.item() * 100,
-            "probabilities": {
-                name: round(prob.item() * 100, 2)
-                for name, prob in zip(
-                    self.class_names, probabilities
-                )
-            }
+    frames = preprocess_video(video_path)
+
+    # Extract EfficientNet features in small batches to reduce memory use.
+    features = []
+
+    with torch.inference_mode():
+        for start in range(0, NUM_FRAMES, 8):
+            batch = frames[start:start + 8].to(device)
+            batch_features = model.backbone(batch)
+            features.append(batch_features)
+
+        features = torch.cat(features, dim=0).unsqueeze(0)
+        logits = model.bigru(features)
+        probabilities = torch.softmax(logits, dim=1)[0]
+
+    predicted_index = int(torch.argmax(probabilities).item())
+
+    return {
+        "prediction": CLASSES[predicted_index],
+        "confidence": float(probabilities[predicted_index].item() * 100),
+        "probabilities": {
+            CLASSES[i]: float(probabilities[i].item() * 100)
+            for i in range(len(CLASSES))
         }
+    }
